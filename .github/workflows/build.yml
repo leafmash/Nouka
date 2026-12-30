@@ -111,7 +111,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir apk
-          for preset in arm64 armv7; do
+          for preset in arm64; do
             godot --headless --path game --export-debug "$preset" "$PWD/apk/river-bloom-$preset.apk" 2>&1 | tee "export-$preset.log"
             test -s "apk/river-bloom-$preset.apk"
           done
