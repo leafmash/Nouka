@@ -3,61 +3,121 @@ name: Build APK
 on:
   push:
     paths:
-      - 'drop/**.zip'
-      - '.github/workflows/build.yml'
+      - "drop/**.zip"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - name: Unpack newest zip from drop folder
+      - name: Select newest committed zip
         run: |
-          shopt -s nullglob nocaseglob
           newest=""
           newest_time=0
-          for zip in drop/*.zip; do
-            time=$(git log -1 --format=%ct -- "$zip")
-            if [ "$time" -gt "$newest_time" ]; then
-              newest="$zip"
-              newest_time=$time
+          for file in drop/*.zip; do
+            [ -f "$file" ] || continue
+            time=$(git log -1 --format=%ct -- "$file")
+            if [ "${time:-0}" -gt "$newest_time" ]; then
+              newest="$file"
+              newest_time="$time"
             fi
           done
           if [ -z "$newest" ]; then
-            if [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
-              echo "PROJECT_DIR=." >> "$GITHUB_ENV"
-              exit 0
-            fi
-            echo "::error::Upload a project zip into the drop folder"
+            echo "::error::No zip found in drop/"
             exit 1
           fi
-          echo "Building $newest"
-          unzip -q -o "$newest" -d "$RUNNER_TEMP/drop"
-          settings=$(find "$RUNNER_TEMP/drop" \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/__MACOSX/*' | awk '{ print length, $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
-          if [ -z "$settings" ]; then
-            echo "::error::No settings.gradle file found inside $newest"
-            exit 1
-          fi
-          echo "PROJECT_DIR=$(dirname "$settings")" >> "$GITHUB_ENV"
+          echo "Using $newest"
+          mkdir game
+          unzip -q "$newest" -d game
+          test -f game/project.godot
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: 17
+          java-version: "17"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Prepare Android SDK
+        run: |
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$manager" --licenses > /dev/null || true
+          "$manager" "platform-tools" "build-tools;36.1.0" "platforms;android-36" > /dev/null
+
+      - name: Install latest stable Godot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/godotengine/godot/releases/latest --jq .tag_name)
+          version=${tag%-stable}
+          echo "Godot $tag"
+          gh release download "$tag" -R godotengine/godot \
+            -p "Godot_v${tag}_linux.x86_64.zip" \
+            -p "Godot_v${tag}_export_templates.tpz"
+          unzip -q "Godot_v${tag}_linux.x86_64.zip"
+          sudo mv "Godot_v${tag}_linux.x86_64" /usr/local/bin/godot
+          templates="$HOME/.local/share/godot/export_templates/${version}.stable"
+          mkdir -p "$templates"
+          unzip -q -j "Godot_v${tag}_export_templates.tpz" -d "$templates"
+          mkdir -p "$HOME/.config/godot"
+          settings="$HOME/.config/godot/editor_settings-$(echo "$version" | cut -d. -f1,2).tres"
+          cat > "$settings" <<SETTINGS
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          SETTINGS
+
+      - uses: actions/cache@v5
         with:
-          gradle-version: 8.11.1
+          path: ~/keystore
+          key: river-bloom-debug-keystore-v1
 
-      - name: Build debug APK
-        run: gradle -p "$PROJECT_DIR" assembleDebug --stacktrace
+      - name: Prepare debug keystore
+        run: |
+          mkdir -p "$HOME/keystore"
+          key="$HOME/keystore/debug.keystore"
+          if [ ! -f "$key" ]; then
+            if [ -f game/debug.keystore ]; then
+              cp game/debug.keystore "$key"
+            else
+              keytool -genkeypair -keystore "$key" -storepass android -keypass android \
+                -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
 
-      - uses: actions/upload-artifact@v4
+      - name: Import and check scripts
+        run: |
+          set -o pipefail
+          godot --headless --path game --import 2>&1 | tee check.log
+          godot --headless --path game --quit-after 120 2>&1 | tee -a check.log
+          if grep -E "SCRIPT ERROR|Parse Error" check.log; then
+            echo "::error::Script errors found"
+            exit 1
+          fi
+
+      - name: Export APKs
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: /home/runner/keystore/debug.keystore
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+        run: |
+          set -o pipefail
+          mkdir apk
+          for preset in arm64 armv7; do
+            godot --headless --path game --export-debug "$preset" "$PWD/apk/river-bloom-$preset.apk" 2>&1 | tee "export-$preset.log"
+            test -s "apk/river-bloom-$preset.apk"
+          done
+
+      - uses: actions/upload-artifact@v6
         with:
-          name: shapla-nouka-apk
-          path: ${{ env.PROJECT_DIR }}/**/build/outputs/apk/debug/*.apk
+          name: river-bloom-apk
+          path: apk/*.apk
           if-no-files-found: error
